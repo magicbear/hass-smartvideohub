@@ -31,6 +31,8 @@ class SmartVideoHub(asyncio.Protocol):
         self.teranex_set = dict()
         self.model = None
         self.name = ""
+        self._receive_buffer = b""
+        self._current_block = None
 
         if loop:
             _LOGGER.debug("Latching onto an existing event loop")
@@ -39,95 +41,101 @@ class SmartVideoHub(asyncio.Protocol):
     def connection_made(self, transport):
         """asyncio callback for a successful connection."""
         _LOGGER.debug("Connected to Black Magic Smart Video Hub API")
+        self._receive_buffer = b""
+        self._current_block = None
+        self.initialised.clear()
         self._transport = transport
         self._connected = True
         self._connecting = False
 
     def data_received(self, data):
-        """asyncio callback when data is received on the socket"""
-        if data != "":
-            lines = str.splitlines(data.decode("utf-8"), 1)
-            current_block = None
-            for line in lines:
-                # Check for blank lines, these indicate the end of a block
-                if not line.strip():
-                    current_block = None
-                elif not line:
-                    break
-                else:
-                    search = re.search("([A-Z ]+):[\r\n]", line)
-                    line_conf = line.split(": ")
+        """Parse complete lines while retaining partial TCP frames and block state."""
+        self._receive_buffer += data
+        while b"\n" in self._receive_buffer:
+            raw_line, self._receive_buffer = self._receive_buffer.split(b"\n", 1)
+            self._process_line(raw_line.rstrip(b"\r").decode("utf-8"))
 
-                    if search:
-                        current_block = search.group(1)
-                        _LOGGER.debug("Parsing block %s", current_block)
-                        if current_block == "END PRELUDE":
-                            self.initialised.set()
-                            self._send_update_callback(output_id=0)
-                    elif current_block == "INPUT LABELS":
-                        input_number = int(line.split(" ", 1)[0]) + 1
-                        input_label = line.split(" ", 1)[1].strip()
-                        self.inputs.setdefault(input_number, input_label)
-                        if input_label != "Input " + str(input_number):
-                            self.filtered_inputs.setdefault(input_number, input_label)
-                        _LOGGER.debug("Named input %i as %s", input_number, input_label)
-                    elif current_block == "OUTPUT LABELS":
-                        output_number = int(line.split(" ", 1)[0]) + 1
-                        output_label = line.split(" ", 1)[1].strip()
-                        self.outputs[output_number]["name"] = output_label
-                        self.outputs[output_number]["output"] = output_number
-                        _LOGGER.debug(
-                            "Named output %i as %s", output_number, output_label
-                        )
-                    elif current_block == "VIDEO OUTPUT ROUTING":
-                        output_id = int(line.split(" ", 1)[0]) + 1
-                        input_id = int(line.split(" ", 1)[1]) + 1
-                        self.outputs[output_id]["input"] = input_id
-                        self.outputs[output_id]["input_name"] = self.get_input_name(input_id)
-                        _LOGGER.debug(
-                            "Output %i is now displaying input %i", output_id, input_id
-                        )
-                        if self.initialised.is_set():
-                            self._send_update_callback(output_id=output_id)
-                    elif current_block == "VIDEOHUB DEVICE":
-                        self.model = MODEL_VIDEOHUB
-                        if len(line_conf) == 2 and line_conf[1].strip() != "":
-                            self.attrs[line_conf[0]] = line_conf[1].strip()
-                            if line_conf[0] == "Friendly Name":
-                                self.name = line_conf[1].strip()
-                    elif current_block == "IDENTITY":
-                        if len(line_conf) == 2 and line_conf[1].strip() != "":
-                            self.attrs[line_conf[0]] = line_conf[1].strip()
-                            if line_conf[0] == "Model":
-                                if line_conf[1].startswith("Blackmagic Web Presenter"):
-                                    self.model = MODEL_STREAMING
-                            elif line_conf[0] == "Label":
-                                self.name = line_conf[1].strip()
-                    elif current_block == "STREAM SETTINGS":
-                        if len(line_conf) == 2 and line_conf[1].strip() != "":
-                            self.stream_set[line_conf[0]] = line_conf[1].strip()
-                        if self.initialised.is_set():
-                            self._send_update_callback(output_id=0)
-                    elif current_block == "STREAM STATE":
-                        if len(line_conf) == 2 and line_conf[1].strip() != "":
-                            self.stream_state[line_conf[0]] = line_conf[1].strip()
-                        if self.initialised.is_set():
-                            self._send_update_callback(output_id=0)
-                    elif current_block == "TERANEX MINI DEVICE":
-                        self.model = MODEL_TERANEX
-                        if len(line_conf) == 2 and line_conf[1].strip() != "":
-                            if line_conf[0] == "Unique ID":
-                                self.attrs[line_conf[0]] = line_conf[1].strip()
-                            elif line_conf[0] == "Label":
-                                self.name = line_conf[1].strip()
-                            self.teranex_set[line_conf[0]] = line_conf[1].strip()
-                        if self.initialised.is_set():
-                            self._send_update_callback(output_id=0)
-                    elif current_block == "VIDEO OUTPUT":
-                        if len(line_conf) == 2 and line_conf[1].strip() != "":
-                            self.teranex_set[line_conf[0]] = line_conf[1].strip()
-                        if self.initialised.is_set():
-                            self._send_update_callback(output_id=0)
+    def _process_line(self, line):
+        """Parse a protocol line, including numbered block headers."""
+        if not line.strip():
+            self._current_block = None
+            return
+
+        search = re.fullmatch(r"[A-Z][A-Z0-9 ]*:", line)
+        line_conf = line.split(": ", 1)
+
+        if search:
+            self._current_block = line[:-1]
+            _LOGGER.debug("Parsing block %s", self._current_block)
+            if self._current_block == "END PRELUDE":
+                self.initialised.set()
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "INPUT LABELS":
+            input_number = int(line.split(" ", 1)[0]) + 1
+            input_label = line.split(" ", 1)[1].strip()
+            self.inputs.setdefault(input_number, input_label)
+            if input_label != "Input " + str(input_number):
+                self.filtered_inputs.setdefault(input_number, input_label)
+            _LOGGER.debug("Named input %i as %s", input_number, input_label)
+        elif self._current_block == "OUTPUT LABELS":
+            output_number = int(line.split(" ", 1)[0]) + 1
+            output_label = line.split(" ", 1)[1].strip()
+            self.outputs[output_number]["name"] = output_label
+            self.outputs[output_number]["output"] = output_number
+            _LOGGER.debug(
+                "Named output %i as %s", output_number, output_label
+            )
+        elif self._current_block == "VIDEO OUTPUT ROUTING":
+            output_id = int(line.split(" ", 1)[0]) + 1
+            input_id = int(line.split(" ", 1)[1]) + 1
+            self.outputs[output_id]["input"] = input_id
+            self.outputs[output_id]["input_name"] = self.get_input_name(input_id)
+            _LOGGER.debug(
+                "Output %i is now displaying input %i", output_id, input_id
+            )
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=output_id)
+        elif self._current_block == "VIDEOHUB DEVICE":
+            self.model = MODEL_VIDEOHUB
+            if len(line_conf) == 2:
+                self.attrs[line_conf[0]] = line_conf[1].strip()
+                if line_conf[0] == "Friendly Name":
+                    self.name = line_conf[1].strip()
+        elif self._current_block == "IDENTITY":
+            if len(line_conf) == 2:
+                self.attrs[line_conf[0]] = line_conf[1].strip()
+                if line_conf[0] == "Model":
+                    if line_conf[1].startswith(
+                        ("Blackmagic Web Presenter", "Blackmagic Streaming Encoder")
+                    ):
+                        self.model = MODEL_STREAMING
+                elif line_conf[0] == "Label":
+                    self.name = line_conf[1].strip()
+        elif self._current_block == "STREAM SETTINGS":
+            if len(line_conf) == 2:
+                self.stream_set[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "STREAM STATE":
+            if len(line_conf) == 2:
+                self.stream_state[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "TERANEX MINI DEVICE":
+            self.model = MODEL_TERANEX
+            if len(line_conf) == 2:
+                if line_conf[0] == "Unique ID":
+                    self.attrs[line_conf[0]] = line_conf[1].strip()
+                elif line_conf[0] == "Label":
+                    self.name = line_conf[1].strip()
+                self.teranex_set[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
+        elif self._current_block == "VIDEO OUTPUT":
+            if len(line_conf) == 2:
+                self.teranex_set[line_conf[0]] = line_conf[1].strip()
+            if self.initialised.is_set():
+                self._send_update_callback(output_id=0)
 
     def connection_lost(self, exc):
         """asyncio callback for a lost TCP connection"""

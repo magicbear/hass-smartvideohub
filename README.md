@@ -5,6 +5,15 @@ Blackmagic provide an API to allow control of their video switches over TCP. Thi
 
 It works well with the [Universal Media Player](https://home-assistant.io/components/media_player.universal/) as you could power TVs/projectors on or off then point the source and source select options at the outputs created by this platform to be able to select the source. 
 
+### Streaming devices
+
+The integration also recognizes Blackmagic Web Presenter and Blackmagic Streaming
+Encoder devices, including Streaming Encoder 4K firmware 4.2.3 (protocol 1.2).
+Configure the encoder's host and TCP port (9977 for the tested Streaming Encoder
+4K) in the integration's configuration flow. These devices expose streaming,
+platform, quality, video mode, stream key, and reboot controls rather than
+VideoHub routing outputs.
+
 ### Usage
 
 To use Smart Video Hub in your installation:
